@@ -6,9 +6,10 @@ tkinter + pyaudiowpatch  ※Windowsのみ対応
 
 import ctypes
 import math
-import random
 import sys
+import time
 import tkinter as tk
+from collections import deque
 
 import numpy as np
 import pyaudiowpatch as pyaudio
@@ -24,7 +25,7 @@ if sys.platform == "win32":
             pass
 
 # --- 設定 ---
-BLOCKSIZE = 2048
+BLOCKSIZE = 512
 FORMAT = pyaudio.paInt16
 
 # --- ビンテージVUメーター カラーテーマ（高解像度・プロ仕様）---
@@ -46,13 +47,31 @@ HEADER_FG = "#c8b070"
 LABEL_FG = "#a89868"
 READOUT_BG = "#1a1a18"
 READOUT_FG = "#88ff88"
-PEAK_LAMP_THRESHOLD = 0.95
 
-SENSITIVITY_PRESETS = [("LOW", 0.25), ("NORMAL", 0.35), ("HIGH", 0.7), ("MAX", 1.4)]
-REFERENCE_DBFS = -20  # 0VU = -20 dBFS
+# 感度は dB で加算する（NORMAL = 校正値そのまま）
+SENSITIVITY_PRESETS = [("LOW", -10.0), ("NORMAL", 0.0), ("HIGH", 6.0), ("MAX", 12.0)]
+# 0VU とする正弦波のレベル。dBFS はピーク基準（フルスケール正弦波 = 0 dBFS）
+REFERENCE_PRESETS = [("-20 dBFS", -20.0), ("-18 dBFS", -18.0), ("-14 dBFS", -14.0), ("-10 dBFS", -10.0)]
+DEFAULT_REFERENCE = "-20 dBFS"
+
+# --- VU計の特性：約300msで99%に到達、行き過ぎ 1〜1.5% ---
+VU_OMEGA = 13.5    # 固有角周波数 [rad/s]
+VU_ZETA = 0.8127   # 減衰比（行き過ぎ約1.25%）
+SCALE_MAX_DB = 3.0
+PIN_T = 1.03       # 針が止まるピンの位置（+3 = 1.0）
+
+OL_THRESHOLD = 10 ** (-0.1 / 20)  # サンプルピーク -0.1 dBFS 以上で点灯
+OL_HOLD_SEC = 1.5
+MAX_HOLD_SEC = 2.0
+MAX_FALL_DB_PER_SEC = 20.0
+
+FRAME_MS = 16
+SILENCE_AFTER_SEC = 0.08   # 無音時は WASAPI ループバックからデータが来ない
+DEVICE_CHECK_SEC = 1.0
+RETRY_SEC = 2.0
 
 # 高解像度表示用に拡大
-WIDTH, HEIGHT = 1000, 380
+WIDTH, HEIGHT = 1000, 420
 BEZEL = 16
 METER_W = 400
 METER_H = 280
@@ -84,7 +103,175 @@ def get_loopback_device(p):
     raise RuntimeError("ループバックデバイスが見つかりません")
 
 
-def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
+class DefaultOutputWatcher:
+    """既定の再生デバイスIDを Core Audio から直接取得する。
+
+    PortAudio は初期化時のデバイス一覧を保持し続けるため、切り替えの検出には使えない。
+    """
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16),
+                    ("d3", ctypes.c_uint16), ("d4", ctypes.c_ubyte * 8)]
+
+    def __init__(self):
+        self._enum = None
+        try:
+            self._ole = ctypes.OleDLL("ole32")
+            self._ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            self._ole.CoTaskMemFree.restype = None
+            try:
+                self._ole.CoInitializeEx(None, 2)
+            except OSError:
+                pass  # 別モードで初期化済みでも利用できる
+            clsid, iid = self._GUID(), self._GUID()
+            self._ole.CLSIDFromString(ctypes.c_wchar_p("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), ctypes.byref(clsid))
+            self._ole.CLSIDFromString(ctypes.c_wchar_p("{A95664D2-9614-4F35-A746-DE8DB63617E6}"), ctypes.byref(iid))
+            enum = ctypes.c_void_p()
+            self._ole.CoCreateInstance(ctypes.byref(clsid), None, 23, ctypes.byref(iid), ctypes.byref(enum))
+            self._enum = enum
+        except (OSError, AttributeError):
+            pass
+
+    @staticmethod
+    def _method(obj, index, restype, *argtypes):
+        vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+    def current_id(self):
+        """既定デバイスのID。取得できなければ None。"""
+        if not self._enum:
+            return None
+        device, text = ctypes.c_void_p(), ctypes.c_void_p()
+        try:
+            # IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole)
+            self._method(self._enum, 4, ctypes.HRESULT, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)(
+                self._enum, 0, 0, ctypes.byref(device))
+            # IMMDevice::GetId
+            self._method(device, 5, ctypes.HRESULT, ctypes.c_void_p)(device, ctypes.byref(text))
+            return ctypes.wstring_at(text.value)
+        except OSError:
+            return None
+        finally:
+            if text:
+                self._ole.CoTaskMemFree(text)
+            if device:
+                self._method(device, 2, ctypes.c_ulong)(device)
+
+
+def rel_to_db(rel):
+    """0VU を 1.0 とする値を VU に変換する。"""
+    return 20 * math.log10(max(rel, 1e-6))
+
+
+def db_to_t(db):
+    """目盛り位置。実機と同じく電圧に比例し、+3 が 1.0、0VU は約 0.71。"""
+    return 10 ** ((db - SCALE_MAX_DB) / 20)
+
+
+class ChannelMeter:
+    """1チャンネル分の VU 計。値は 0VU = 1.0 の電圧比。"""
+
+    PIN = PIN_T * 10 ** (SCALE_MAX_DB / 20)
+
+    def __init__(self):
+        self.level = 0.0
+        self.velocity = 0.0
+        self.max_level = 0.0
+        self._max_hold = 0.0
+        self._ol_hold = 0.0
+        self._dt = None
+
+    @property
+    def overload(self):
+        return self._ol_hold > 0
+
+    @property
+    def pinned(self):
+        return self.level >= self.PIN
+
+    def _set_dt(self, dt):
+        # 2次系の厳密な離散化。刻み幅による誤差が出ない
+        self._dt = dt
+        decay = VU_ZETA * VU_OMEGA
+        wd = VU_OMEGA * math.sqrt(1 - VU_ZETA ** 2)
+        e = math.exp(-decay * dt)
+        c, s = math.cos(wd * dt), math.sin(wd * dt)
+        self._a = e * (c + decay / wd * s)
+        self._b = e * s / wd
+        self._c = -e * s * VU_OMEGA ** 2 / wd
+        self._d = e * (c - decay / wd * s)
+
+    def advance(self, targets, dt, peak=0.0):
+        """整流平均の列 targets（1要素 = dt 秒）で針を進める。"""
+        if dt != self._dt:
+            self._set_dt(dt)
+        x, v, top = self.level, self.velocity, 0.0
+        for u in targets:
+            err = x - u
+            x, v = u + self._a * err + self._b * v, self._c * err + self._d * v
+            if x >= self.PIN:
+                x, v = self.PIN, min(v, 0.0)
+            elif x < 0.0:
+                x, v = 0.0, 0.0
+            if x > top:
+                top = x
+        self.level, self.velocity = x, v
+
+        elapsed = len(targets) * dt
+        self._ol_hold = OL_HOLD_SEC if peak >= OL_THRESHOLD else max(0.0, self._ol_hold - elapsed)
+        if top >= self.max_level:
+            self.max_level, self._max_hold = top, MAX_HOLD_SEC
+        elif self._max_hold > 0:
+            self._max_hold -= elapsed
+        else:
+            self.max_level = max(top, self.max_level * 10 ** (-MAX_FALL_DB_PER_SEC * elapsed / 20))
+
+
+class StereoMeter:
+    """PCM ブロックを約1msごとに整流平均し、左右の針へ渡す。"""
+
+    def __init__(self):
+        self.left, self.right = ChannelMeter(), ChannelMeter()
+        self.reference_db = dict(REFERENCE_PRESETS)[DEFAULT_REFERENCE]
+        self.sensitivity_db = 0.0
+        self.reset_input()
+
+    def reset_input(self):
+        self._rest = np.empty((0, 2), dtype=np.float32)
+
+    def process(self, frames, rate):
+        """frames: (N, 2) の float 配列（フルスケール = 1.0）。"""
+        data = np.concatenate((self._rest, frames))
+        step = max(1, rate // 1000)
+        n = len(data) // step
+        self._rest = data[n * step:]
+        if n == 0:
+            return
+        rect = np.abs(data[:n * step])
+        # 正弦波の整流平均は 振幅×2/π。ピーク換算してから基準レベルとの比にする
+        gain = math.pi / 2 * 10 ** ((self.sensitivity_db - self.reference_db) / 20)
+        means = rect.reshape(n, step, 2).mean(axis=1) * gain
+        peaks = rect.max(axis=0)
+        self.left.advance(means[:, 0].tolist(), step / rate, float(peaks[0]))
+        self.right.advance(means[:, 1].tolist(), step / rate, float(peaks[1]))
+
+    def silence(self, seconds):
+        targets = [0.0] * max(1, round(min(seconds, 2.0) * 1000))
+        self.left.advance(targets, 0.001)
+        self.right.advance(targets, 0.001)
+
+
+def _dial_gradient(width, height):
+    """文字盤の縦グラデーションを1枚の画像で作る（図形を並べるより再描画が軽い）。"""
+    t = np.linspace(0, 1, height)
+    fade = 1.0 - 0.25 * (2 * np.abs(t - 0.5)) ** 1.5
+    lo, hi = np.array([0xD8, 0xCC, 0xB8]), np.array([0xF0, 0xE8, 0xDC])
+    rows = (lo + (hi - lo) * fade[:, None]).astype(np.uint8)
+    pixels = np.repeat(rows[:, None, :], width, axis=1)
+    return tk.PhotoImage(data=b"P6 %d %d 255\n" % (width, height) + pixels.tobytes(), format="PPM")
+
+
+def _draw_one_meter(canvas, ox, oy, w, h, meter, label):
     """静的背景は初回のみ描画、毎フレームは動的要素のみ更新。"""
     cx = ox + w // 2
     cy = oy + h - 18
@@ -98,14 +285,6 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
     ANGLE_LEFT = 130
     ANGLE_RIGHT = 50
     ELLIPSE_Y = 0.80
-    SCALE_CURVE_EXP = 1.12
-
-    def db_to_t(db):
-        x = (db + 20) / 23
-        return x ** SCALE_CURVE_EXP
-
-    def level_to_db(v):
-        return v * 23 - 20
 
     def t_to_angle(t):
         return ANGLE_LEFT - (ANGLE_LEFT - ANGLE_RIGHT) * t
@@ -114,13 +293,12 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
         return cx + r * math.cos(rad), cy - r * math.sin(rad) * ELLIPSE_Y
 
     def draw_smooth_arc(cx_c, cy_c, r, start_deg, extent_deg, color, width):
-        n = max(240, int(abs(extent_deg) * 6.0))
-        for i in range(n):
-            a1 = math.radians(start_deg + extent_deg * i / n)
-            a2 = math.radians(start_deg + extent_deg * (i + 1) / n)
-            x1, y1 = cx_c + r * math.cos(a1), cy_c - r * math.sin(a1) * ELLIPSE_Y
-            x2, y2 = cx_c + r * math.cos(a2), cy_c - r * math.sin(a2) * ELLIPSE_Y
-            canvas.create_line(x1, y1, x2, y2, fill=color, width=width, capstyle=tk.ROUND, tags=static_tag)
+        n = max(24, int(abs(extent_deg)))
+        points = []
+        for i in range(n + 1):
+            a = math.radians(start_deg + extent_deg * i / n)
+            points += [cx_c + r * math.cos(a), cy_c - r * math.sin(a) * ELLIPSE_Y]
+        canvas.create_line(*points, fill=color, width=width, capstyle=tk.BUTT, tags=static_tag)
 
     if not hasattr(canvas, "_meter_cache"):
         canvas._meter_cache = {}
@@ -144,18 +322,8 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
         canvas.create_line(ox + 5, oy + h - 5, ox + w - 5, oy + h - 5, fill="#404040", width=1, tags=static_tag)
         canvas.create_line(ox + w - 5, oy + 5, ox + w - 5, oy + h - 5, fill="#404040", width=1, tags=static_tag)
 
-        n_bands = 120
-        band_h = max(1, dial_h // n_bands)
-        for i in range(n_bands):
-            t = i / max(1, n_bands - 1)
-            fade = 1.0 - 0.25 * (2 * abs(t - 0.5)) ** 1.5
-            r = int(0xD8 + (0xF0 - 0xD8) * fade)
-            g = int(0xCC + (0xE8 - 0xCC) * fade)
-            b = int(0xB8 + (0xDC - 0xB8) * fade)
-            color = f"#{r:02x}{g:02x}{b:02x}"
-            y1 = dial_top + i * band_h
-            y2 = min(dial_top + (i + 1) * band_h, dial_bottom)
-            canvas.create_rectangle(dial_left, y1, dial_right, y2, fill=color, outline="", tags=static_tag)
+        dial_image = _dial_gradient(dial_right - dial_left, dial_bottom - dial_top)
+        canvas.create_image(dial_left, dial_top, image=dial_image, anchor="nw", tags=static_tag)
         canvas.create_rectangle(dial_left, dial_top, dial_right, dial_bottom, outline="#a09068", width=1, tags=static_tag)
 
         canvas.create_line(dial_left + 2, dial_top + 2, dial_right - 2, dial_top + 2, fill="#c0b090", width=1, tags=static_tag)
@@ -172,7 +340,7 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
         canvas.create_text(lamp_x - 10, lamp_y + 1, text="OL", fill=SCALE_GRAY, font=(FONT_UI, 7), anchor="e", tags=static_tag)
 
         draw_smooth_arc(cx, cy, radius, ANGLE_RIGHT, ANGLE_LEFT - ANGLE_RIGHT, SCALE_BLACK, 2)
-        draw_smooth_arc(cx, cy, radius, ANGLE_RIGHT, 12, RED_ZONE, 4)
+        draw_smooth_arc(cx, cy, radius, ANGLE_RIGHT, t_to_angle(db_to_t(0)) - ANGLE_RIGHT, RED_ZONE, 4)
 
         major_dbs = [-20, -10, -7, -5, -3, -2, -1, 0]
         label_dbs_black = [-20, -10, -7, -5, -3, 0]
@@ -219,8 +387,8 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
         canvas.create_text(box1_x1 + box_w // 2, box_y - 10, text="CURRENT", fill=SCALE_GRAY, font=(FONT_UI, 7), tags=static_tag)
         canvas.create_text(box2_x1 + box_w // 2, box_y - 10, text="MAX.", fill=SCALE_GRAY, font=(FONT_UI, 7), tags=static_tag)
 
-        curr_text_id = canvas.create_text(box1_x1 + box_w // 2, box_y + box_h // 2, text="-20.0", fill=READOUT_FG, font=(FONT_MONO, 11, "bold"), tags=dynamic_tag)
-        peak_text_id = canvas.create_text(box2_x1 + box_w // 2, box_y + box_h // 2, text="-20.0", fill=READOUT_FG, font=(FONT_MONO, 11, "bold"), tags=dynamic_tag)
+        curr_text_id = canvas.create_text(box1_x1 + box_w // 2, box_y + box_h // 2, text="---", fill=READOUT_FG, font=(FONT_MONO, 11, "bold"), tags=dynamic_tag)
+        peak_text_id = canvas.create_text(box2_x1 + box_w // 2, box_y + box_h // 2, text="---", fill=READOUT_FG, font=(FONT_MONO, 11, "bold"), tags=dynamic_tag)
 
         plate_y1 = box_y - 34
         plate_y2 = box_y - 24
@@ -248,6 +416,8 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
 
         cache = {
             "meter_key": meter_key,
+            "dial_image": dial_image,  # 参照を保持しないと画像が消える
+            "shown": {},
             "lamp_inner_id": lamp_inner_id,
             "curr_text_id": curr_text_id,
             "peak_text_id": peak_text_id,
@@ -260,8 +430,32 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
         canvas.tag_raise(dynamic_tag)
 
     # dynamic update only
-    t_level = max(0, min(1, level)) ** SCALE_CURVE_EXP
-    rad = math.radians(t_to_angle(t_level))
+    shown = cache["shown"]
+    t_level = min(PIN_T, meter.level / 10 ** (SCALE_MAX_DB / 20))
+    if abs(t_level - shown.get("t", -1)) > 1e-4:
+        shown["t"] = t_level
+        _move_needle(canvas, cache, cx, cy, radius, math.radians(t_to_angle(t_level)), rad_to_xy)
+
+    lamp_on = meter.overload
+    if shown.get("lamp") != lamp_on:
+        shown["lamp"] = lamp_on
+        canvas.itemconfig(cache["lamp_inner_id"], fill="#d02020" if lamp_on else "#2a0f0f", outline="#ff7070" if lamp_on else "#4a2020")
+
+    for key, value in (("curr_text_id", meter.level), ("peak_text_id", meter.max_level)):
+        text = _format_vu(value)
+        if shown.get(key) != text:
+            shown[key] = text
+            canvas.itemconfig(cache[key], text=text)
+
+
+def _format_vu(rel):
+    if rel >= ChannelMeter.PIN:
+        return "OVER"
+    db = rel_to_db(rel)
+    return "---" if db < -40 else f"{db:+.1f}"
+
+
+def _move_needle(canvas, cache, cx, cy, radius, rad, rad_to_xy):
     needle_len = radius + 50
     nx, ny = rad_to_xy(needle_len, rad)
     perp = rad + math.pi / 2
@@ -282,16 +476,6 @@ def _draw_one_meter(canvas, ox, oy, w, h, level, peak, label):
     canvas.coords(cache["needle_base_id"], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], p4[0], p4[1])
     canvas.coords(cache["needle_hi_id"], mid1[0], mid1[1], mid2[0], mid2[1], p3[0], p3[1], p4[0], p4[1])
 
-    lamp_on = peak >= PEAK_LAMP_THRESHOLD
-    canvas.itemconfig(cache["lamp_inner_id"], fill="#d02020" if lamp_on else "#2a0f0f", outline="#ff7070" if lamp_on else "#4a2020")
-
-    db_current = level_to_db(level)
-    db_peak = level_to_db(peak)
-    txt_current = f"{db_current:+.1f}" if db_current >= 0 else f"{db_current:.1f}"
-    txt_peak = f"{db_peak:+.1f}" if db_peak >= 0 else f"{db_peak:.1f}"
-    canvas.itemconfig(cache["curr_text_id"], text=txt_current)
-    canvas.itemconfig(cache["peak_text_id"], text=txt_peak)
-
 
 class SpectrumAnalyzer:
     def __init__(self):
@@ -308,14 +492,15 @@ class SpectrumAnalyzer:
         self.channels = 1
         self.rate = 48000
 
-        self.vu_level = 0.0
-        self.vu_peak = 0.0
-        self.vu_level_r = 0.0
-        self.vu_peak_r = 0.0
-        self.vu_sensitivity_gain = next(
-            (gain for name, gain in SENSITIVITY_PRESETS if name == "NORMAL"),
-            1.0,
-        )
+        self.meter = StereoMeter()
+        self._blocks = deque(maxlen=512)  # 音声スレッド → UI の受け渡し
+        self._watcher = DefaultOutputWatcher()
+        self._output_id = None
+        self._last_data = self._last_tick = time.perf_counter()
+        self._next_check = 0.0
+        self._error = None
+        self._status_text = None
+        self._layout = None
         self._always_on_top = False
         self._drag_start_x = 0
         self._drag_start_y = 0
@@ -340,26 +525,27 @@ class SpectrumAnalyzer:
         _bind_drag(lbl_title)
 
         ctrl_panel = tk.Frame(header, bg=CHASSIS_LO, relief=tk.SUNKEN, bd=2)
-        ctrl_panel.pack(side=tk.RIGHT, padx=12, pady=6)
-        ctrl_inner = tk.Frame(ctrl_panel, bg=CHASSIS, padx=14, pady=8)
+        ctrl_panel.pack(side=tk.RIGHT, padx=12, pady=3)
+        ctrl_inner = tk.Frame(ctrl_panel, bg=CHASSIS, padx=14, pady=1)
         ctrl_inner.pack()
         ctrl_row = tk.Frame(ctrl_inner, bg=CHASSIS)
         ctrl_row.pack()
 
-        def _add_sens_control(parent, label_text, var_name, callback):
+        def _add_menu_control(parent, label_text, var_name, presets, default, callback):
             f = tk.Frame(parent, bg=CHASSIS)
             f.pack(side=tk.LEFT, padx=(0, 14))
             _bind_drag(f)
             tk.Label(f, text=label_text, font=(FONT_UI, 8), fg=LABEL_FG, bg=CHASSIS).pack(side=tk.LEFT, padx=(0, 4))
-            var = tk.StringVar(value="NORMAL")
+            var = tk.StringVar(value=default)
             setattr(self, var_name, var)
-            menu = tk.OptionMenu(f, var, *[s[0] for s in SENSITIVITY_PRESETS], command=callback)
+            menu = tk.OptionMenu(f, var, *[s[0] for s in presets], command=callback)
             menu.configure(bg="#161616", fg=HEADER_FG, highlightthickness=0, font=(FONT_UI, 9))
             menu["menu"].configure(bg="#161616", fg=HEADER_FG)
             menu.pack(side=tk.LEFT)
             return f
 
-        _add_sens_control(ctrl_row, "SENS", "vu_sens_var", self._on_vu_sensitivity_change)
+        _add_menu_control(ctrl_row, "0VU", "vu_ref_var", REFERENCE_PRESETS, DEFAULT_REFERENCE, self._on_reference_change)
+        _add_menu_control(ctrl_row, "SENS", "vu_sens_var", SENSITIVITY_PRESETS, "NORMAL", self._on_vu_sensitivity_change)
 
         self._topmost_btn = tk.Button(
             ctrl_row, text="□ TOP", font=(FONT_UI, 9, "bold"),
@@ -405,7 +591,7 @@ class SpectrumAnalyzer:
             bg=CHASSIS, highlightthickness=0,
         )
         self.vu_canvas.pack(fill=tk.BOTH, expand=True)
-        self.vu_canvas.bind("<Configure>", lambda e: self._draw_vu_meters())
+        self.vu_canvas.bind("<Configure>", lambda e: self._layout_vu_meters())
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -417,10 +603,10 @@ class SpectrumAnalyzer:
         self.root.geometry(f"+{event.x_root - self._drag_start_x}+{event.y_root - self._drag_start_y}")
 
     def _on_vu_sensitivity_change(self, value):
-        for name, gain in SENSITIVITY_PRESETS:
-            if name == value:
-                self.vu_sensitivity_gain = gain
-                break
+        self.meter.sensitivity_db = dict(SENSITIVITY_PRESETS)[value]
+
+    def _on_reference_change(self, value):
+        self.meter.reference_db = dict(REFERENCE_PRESETS)[value]
 
     def _toggle_always_on_top(self):
         self._always_on_top = not self._always_on_top
@@ -430,15 +616,11 @@ class SpectrumAnalyzer:
         else:
             self._topmost_btn.configure(text="□ TOP", fg="#80c8a0")
 
-    def _on_spec_sensitivity_change(self, value):
-        for name, gain in SENSITIVITY_PRESETS:
-            if name == value:
-                self.spec_sensitivity_gain = gain
-                break
-
-    def _open_loopback_stream(self):
+    def _open_audio(self):
+        # PyAudio を作り直さないと、変更後のデバイス一覧が反映されない
+        self.pyaudio_instance = pyaudio.PyAudio()
         self.device = get_loopback_device(self.pyaudio_instance)
-        self.channels = min(2, self.device["maxInputChannels"])
+        self.channels = max(1, self.device["maxInputChannels"])
         self.rate = int(self.device["defaultSampleRate"])
         self.stream = self.pyaudio_instance.open(
             format=FORMAT,
@@ -447,110 +629,77 @@ class SpectrumAnalyzer:
             frames_per_buffer=BLOCKSIZE,
             input=True,
             input_device_index=self.device["index"],
+            stream_callback=self._on_audio,
         )
 
-    def _close_loopback_stream(self):
-        if self.stream:
-            try:
-                self.stream.stop_stream()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+    def _on_audio(self, in_data, frame_count, time_info, status):
+        """音声スレッドから呼ばれる。溜めるだけにして取りこぼしを防ぐ。"""
+        self._blocks.append(in_data)
+        return None, pyaudio.paContinue
 
-    def _wasapi_default_output_device_index(self):
-        wasapi = self.pyaudio_instance.get_host_api_info_by_type(pyaudio.paWASAPI)
-        return wasapi["defaultOutputDevice"]
+    def _close_audio(self):
+        for obj, names in ((self.stream, ("stop_stream", "close")), (self.pyaudio_instance, ("terminate",))):
+            for name in names if obj else ():
+                try:
+                    getattr(obj, name)()
+                except Exception:
+                    pass  # デバイスが既に外れている場合
+        self.stream = self.pyaudio_instance = None
+        self._blocks.clear()
+        self.meter.reset_input()
 
     def _reload_audio_device(self):
-        """再生デバイス変更後など、ループバック入力を現在の既定に付け直す。"""
-        if self.pyaudio_instance is None:
-            return
+        """現在の既定デバイスにつなぎ直す。失敗時は一定間隔で再試行される。"""
+        self._close_audio()
+        self._output_id = self._watcher.current_id()
         try:
-            self._close_loopback_stream()
-            self._open_loopback_stream()
-            self._cached_default_output_index = self._wasapi_default_output_device_index()
-        except Exception:
-            try:
-                self._close_loopback_stream()
-            except Exception:
-                pass
+            self._open_audio()
+            self._error = None
+        except Exception as e:
+            self._close_audio()
+            self._error = str(e) or type(e).__name__
+        self._next_check = time.perf_counter() + (RETRY_SEC if self._error else DEVICE_CHECK_SEC)
 
-    def _maybe_switch_loopback_to_new_default(self):
-        """既定の再生デバイスが変わったらループバックを付け替える（Bluetooth 切替など）。"""
-        if self.pyaudio_instance is None:
-            return
-        try:
-            cur = self._wasapi_default_output_device_index()
-            if cur == getattr(self, "_cached_default_output_index", None):
-                return
-            self._cached_default_output_index = cur
-            self._close_loopback_stream()
-            self._open_loopback_stream()
-        except Exception:
-            try:
-                self._close_loopback_stream()
-            except Exception:
-                pass
+    def _check_device(self):
+        """既定デバイスの変更やストリーム停止を検出してつなぎ直す。"""
+        self._next_check = time.perf_counter() + DEVICE_CHECK_SEC
+        if (self.stream is None or not self.stream.is_active()
+                or self._watcher.current_id() != self._output_id):
+            self._reload_audio_device()
 
     def _setup_audio(self):
-        try:
-            self.pyaudio_instance = pyaudio.PyAudio()
-            self._open_loopback_stream()
-            self._cached_default_output_index = self._wasapi_default_output_device_index()
-            self._loopback_check_counter = 0
-            self._update_loop()
-        except Exception as e:
-            self.vu_canvas.create_text(
-                METER_W + DIVIDER // 2, METER_H // 2,
-                text=f"ERROR:\n{e}",
-                fill="#aa6600",
-                font=(FONT_UI, 10),
-                justify="center",
-            )
+        self._reload_audio_device()
+        self._update_loop()
 
-    def _get_audio_data(self):
-        if self.stream is None:
-            return None
-        try:
-            available = self.stream.get_read_available()
-            if available < BLOCKSIZE:
-                return None
-            raw_data = self.stream.read(BLOCKSIZE, exception_on_overflow=False)
-        except Exception:
-            return None
+    def _process_audio(self):
+        now = time.perf_counter()
+        elapsed, self._last_tick = now - self._last_tick, now
+        blocks = []
+        while self._blocks:
+            blocks.append(self._blocks.popleft())
+        if blocks:
+            self._last_data = now
+            data = np.frombuffer(b"".join(blocks), dtype=np.int16).astype(np.float32) / 32768.0
+            data = data.reshape(-1, self.channels)
+            # モノラルは左右に同じ信号、多チャンネルは先頭2ch（FL/FR）
+            self.meter.process(data[:, [0, 0]] if self.channels == 1 else data[:, :2], self.rate)
+        elif now - self._last_data > SILENCE_AFTER_SEC:
+            self.meter.silence(elapsed)
 
-        if not raw_data:
-            return None
-        # struct.unpack より frombuffer の方が軽い
-        data_i16 = np.frombuffer(raw_data, dtype=np.int16)
-        if data_i16.size == 0:
-            return None
-        data = data_i16.astype(np.float32) / 32768.0
-        if self.channels == 2:
-            data_l = data[::2]
-            data_r = data[1::2]
-            data_mono = (data_l + data_r) / 2
+    def _update_status(self):
+        if self._error:
+            text = f"ERROR: {self._error}"
         else:
-            data_l = data
-            data_r = data
-            data_mono = data
+            name = self.device["name"].replace(" [Loopback]", "")
+            quiet = max(self.meter.left.level, self.meter.right.level) < 1e-3
+            text = f"{name}  -  NO SIGNAL" if quiet else name
+        if len(text) > 60:
+            text = text[:59] + "…"
+        if text != self._status_text:
+            self._status_text = text
+            self.vu_canvas.itemconfig("status", text=text, fill="#d07040" if self._error else SCALE_GRAY)
 
-        def to_vu(samples):
-            rms = float(np.sqrt(np.mean(samples ** 2)))
-            if not math.isfinite(rms):
-                return 0.0
-            db = 20 * math.log10(rms + 1e-10)
-            db_vu = db - REFERENCE_DBFS  # 0VU = -18 dBFS
-            return max(0, min(1, (db_vu + 20) / 23))
-
-        vu_l = to_vu(data_l)
-        vu_r = to_vu(data_r)
-        vu_mono = to_vu(data_mono)
-
-        return (vu_l, vu_r) if self.channels == 2 else (vu_mono, vu_mono)
-
-    def _draw_vu_meters(self):
+    def _layout_vu_meters(self):
         cw = max(1, self.vu_canvas.winfo_width())
         ch = max(1, self.vu_canvas.winfo_height())
 
@@ -566,62 +715,41 @@ class SpectrumAnalyzer:
         ox = max(4, (cw - total_w) // 2)
         oy = max(4, (ch - bottom_space - meter_h) // 2)
 
-        _draw_one_meter(self.vu_canvas, ox, oy, meter_w, meter_h, self.vu_level, self.vu_peak, "vul")
-        _draw_one_meter(self.vu_canvas, ox + meter_w + divider, oy, meter_w, meter_h, self.vu_level_r, self.vu_peak_r, "vur")
+        self._layout = (ox, oy, meter_w, meter_h, divider)
+        self.vu_canvas.delete("lr_labels", "status")
+        label_y = oy + meter_h + 14
+        self.vu_canvas.create_text(ox + meter_w // 2, label_y, text="L", fill=LABEL_FG, font=(FONT_UI, 10), tags="lr_labels")
+        self.vu_canvas.create_text(ox + meter_w + divider + meter_w // 2, label_y, text="R", fill=LABEL_FG, font=(FONT_UI, 10), tags="lr_labels")
+        self.vu_canvas.create_text(cw // 2, label_y, text="", font=(FONT_UI, 8), tags="status")
+        self._status_text = None
+        self._draw_vu_meters()
 
-        self.vu_canvas.delete("lr_labels")
-        self.vu_canvas.create_text(ox + meter_w // 2, oy + meter_h + 14, text="L", fill=LABEL_FG, font=(FONT_UI, 10), tags="lr_labels")
-        self.vu_canvas.create_text(ox + meter_w + divider + meter_w // 2, oy + meter_h + 14, text="R", fill=LABEL_FG, font=(FONT_UI, 10), tags="lr_labels")
+    def _draw_vu_meters(self):
+        if self._layout is None:
+            return
+        ox, oy, meter_w, meter_h, divider = self._layout
+        _draw_one_meter(self.vu_canvas, ox, oy, meter_w, meter_h, self.meter.left, "vul")
+        _draw_one_meter(self.vu_canvas, ox + meter_w + divider, oy, meter_w, meter_h, self.meter.right, "vur")
 
     def _update_loop(self):
         try:
-            self._loopback_check_counter = getattr(self, "_loopback_check_counter", 0) + 1
-            if self._loopback_check_counter >= 25:
-                self._loopback_check_counter = 0
-                self._maybe_switch_loopback_to_new_default()
-
-            result = self._get_audio_data()
-            if result is not None:
-                vu_l, vu_r = result
-                g = self.vu_sensitivity_gain
-                vu_l_g = min(1.0, vu_l * g)
-                vu_r_g = min(1.0, vu_r * g)
-            else:
-                # 入力が取れない/無音時も必ず-20へ落ちるようにする
-                vu_l_g = 0.0
-                vu_r_g = 0.0
-
-            dt = BLOCKSIZE / self.rate
-            tau = 0.08  # メーター時定数
-            peak_decay = 0.90  # ピーク保持率
-            alpha = min(1.0, dt / tau)
-
-            self.vu_level += (vu_l_g - self.vu_level) * alpha
-            if self.vu_level > 0.02 or vu_l_g > 0.02:
-                self.vu_level += random.gauss(0.0, 0.001)
-            self.vu_level = max(0, min(1, self.vu_level))
-            self.vu_peak = max(vu_l_g, self.vu_peak * peak_decay)
-
-            self.vu_level_r += (vu_r_g - self.vu_level_r) * alpha
-            if self.vu_level_r > 0.02 or vu_r_g > 0.02:
-                self.vu_level_r += random.gauss(0.0, 0.001)
-            self.vu_level_r = max(0, min(1, self.vu_level_r))
-            self.vu_peak_r = max(vu_r_g, self.vu_peak_r * peak_decay)
-
+            if time.perf_counter() >= self._next_check:
+                self._check_device()
+            self._process_audio()
             self._draw_vu_meters()
-        except Exception:
-            # UIループ停止を防ぐ: 一時的なオーディオ/描画エラーは次フレームへ
-            pass
+            self._update_status()
+        except Exception as e:
+            # UIループは止めず、原因を画面に出してつなぎ直しを待つ
+            self._close_audio()
+            self._error = f"{type(e).__name__}: {e}"
+            self._next_check = time.perf_counter() + RETRY_SEC
+            self._status_text = None
+            self._update_status()
         finally:
-            self.root.after(60, self._update_loop)
+            self.root.after(FRAME_MS, self._update_loop)
 
     def _on_close(self):
-        self._close_loopback_stream()
-        if self.pyaudio_instance:
-            try:
-                self.pyaudio_instance.terminate()
-            except Exception:
-                pass
+        self._close_audio()
         self.root.destroy()
 
     def run(self):
